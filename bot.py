@@ -27,8 +27,8 @@ STOP_WORDS = [
     "зарядка", "зарядне", "зарядное", "блок живлення", "блок питания", "адаптер", "кабель",
     "клавіатура", "клавиатура", "тачпад", "шлейф", "петлі", "петли", "корпус", "кришка",
     "матриця", "матрица", "екран", "экран", "дисплей", "батарея", "аккумулятор", "акумулятор",
-    "кулер", "вентилятор", "материнська", "материнская", "плата",
-    "розбірка", "не робочий", "нерабочий", "під ремонт", "под ремонт", "наклейка", "плівка"
+    "кулер", "вентилятор", "материнська", "материнская", "плата", "на запчастини", "на запчасти",
+    "розбірка", "разборка", "не робочий", "нерабочий", "під ремонт", "под ремонт", "наклейка", "плівка"
 ]
 
 HEADERS = {
@@ -37,6 +37,8 @@ HEADERS = {
     "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://www.olx.ua/uk/",
 }
+
+_RESOLVED_GEMINI_MODEL = None
 
 
 def load_seen_ads():
@@ -168,6 +170,46 @@ def extract_basic_specs_fallback(details):
     return specs
 
 
+def resolve_gemini_model():
+    """Находит доступную модель Gemini с поддержкой generateContent через ListModels."""
+    global _RESOLVED_GEMINI_MODEL
+    if _RESOLVED_GEMINI_MODEL:
+        return _RESOLVED_GEMINI_MODEL
+
+    candidates = []
+    try:
+        resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}",
+            timeout=15
+        )
+        if resp.status_code == 200:
+            models = resp.json().get("models", [])
+            supported = []
+            for m in models:
+                methods = m.get("supportedGenerationMethods", [])
+                name = m.get("name", "")
+                if "generateContent" in methods and name.startswith("models/"):
+                    short_name = name.split("/", 1)[1]
+                    if "gemini" in short_name and "embedding" not in short_name:
+                        supported.append(short_name)
+
+            # Предпочитаем быстрые flash-модели
+            preferred = [n for n in supported if "flash" in n and "lite" not in n]
+            lite = [n for n in supported if "flash-lite" in n]
+            others = [n for n in supported if n not in preferred and n not in lite]
+            candidates = preferred + lite + others
+            if candidates:
+                print(f"Доступні моделі Gemini: {', '.join(candidates[:5])}")
+    except Exception as e:
+        print(f"Не вдалося отримати список моделей Gemini: {e}")
+
+    if not candidates:
+        candidates = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+
+    _RESOLVED_GEMINI_MODEL = candidates[0]
+    return _RESOLVED_GEMINI_MODEL
+
+
 def analyze_with_gemini(details):
     if not GEMINI_API_KEY:
         return {
@@ -214,7 +256,8 @@ def analyze_with_gemini(details):
         except Exception:
             pass
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.0-flash:generateContent?key={GEMINI_API_KEY}"
+    model_name = resolve_gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.15}
@@ -230,7 +273,7 @@ def analyze_with_gemini(details):
             if isinstance(parsed, dict):
                 return parsed
         else:
-            print(f"Помилка Gemini API ({resp.status_code}): {resp.text[:300]}")
+            print(f"Помилка Gemini API ({resp.status_code}) для {model_name}: {resp.text[:300]}")
     except Exception as e:
         print(f"Помилка розбору відповіді Gemini: {e}")
 
