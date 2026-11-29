@@ -13,10 +13,13 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 OLX_URL = (
     "https://www.olx.ua/uk/elektronika/noutbuki-i-aksesuary/noutbuki/q-redmibook/"
-    "?search%5Bfilter_float_price:to%5D=15000&search%5Border%5D=created_at:desc"
+    "?search%5Bfilter_float_price:from%5D=0&search%5Bfilter_float_price:to%5D=15000"
+    "&search%5Border%5D=created_at:desc"
 )
+MIN_PRICE = 0
 MAX_PRICE = 15000
 DB_FILE = "seen_ads.json"
+MAX_SEEN_HISTORY = 300
 
 STOP_WORDS = [
     "чохол", "чехол", "сумка", "рюкзак", "накладка", "кейс",
@@ -39,15 +42,18 @@ def load_seen_ads():
     if os.path.exists(DB_FILE):
         with open(DB_FILE, "r", encoding="utf-8") as f:
             try:
-                return set(json.load(f))
+                data = json.load(f)
+                if isinstance(data, list):
+                    return list(dict.fromkeys(data))[-MAX_SEEN_HISTORY:]
             except json.JSONDecodeError:
-                return set()
-    return set()
+                return []
+    return []
 
 
-def save_seen_ads(seen_set):
+def save_seen_ads(seen_list):
+    trimmed = list(dict.fromkeys(seen_list))[-MAX_SEEN_HISTORY:]
     with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen_set), f, ensure_ascii=False, indent=2)
+        json.dump(trimmed, f, ensure_ascii=False, indent=2)
 
 
 def is_trash(title):
@@ -70,7 +76,6 @@ def clean_photo_url(url):
 
 
 def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc):
-    """Збирає фото, повний опис, характеристики OLX, доставку та дату зі сторінки оголошення."""
     details = {
         "title": fallback_title,
         "price": fallback_price,
@@ -88,29 +93,24 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Заголовок
         h_tag = soup.find("h4", {"data-cy": "ad_title"}) or soup.find("h1")
         if h_tag and h_tag.get_text(strip=True):
             details["title"] = h_tag.get_text(strip=True)
 
-        # Повний опис
         desc_div = soup.find("div", {"data-cy": "ad_description"})
         if desc_div:
             raw_desc = desc_div.get_text("\n", strip=True)
             raw_desc = re.sub(r"^Опис\s*\n?", "", raw_desc, flags=re.IGNORECASE)
             details["description"] = raw_desc.strip()
 
-        # Дата публікації
         posted_span = soup.find("span", {"data-cy": "ad-posted-at"})
         if posted_span:
             details["location_date"] = posted_span.get_text(strip=True)
 
-        # OLX Доставка
         page_text_lower = soup.get_text(" ", strip=True).lower()
         if "olx доставка" in page_text_lower or "купити з доставкою" in page_text_lower:
             details["olx_delivery"] = True
 
-        # Усі параметри зі сторінки оголошення (Діагональ, ОЗП, Стан, Марка тощо)
         for ul in soup.find_all("ul"):
             for li in ul.find_all("li"):
                 txt = li.get_text(" ", strip=True)
@@ -123,7 +123,6 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
                         if val_s and val_s not in details["tags"]:
                             details["tags"].append(val_s)
 
-        # Фотографії з галереї (до 10 штук)
         seen_photos = set()
         for img in soup.find_all("img"):
             src = img.get("src") or img.get("data-src") or ""
@@ -141,31 +140,57 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
     return details
 
 
+def extract_basic_specs_fallback(details):
+    full_text = f"{details['title']}\n{details['description']}\n" + "\n".join(details["params_raw"])
+    specs = []
+
+    cpu_match = re.search(
+        r"(ryzen\s*[3579]\s*\d{4}[a-z]*|core\s*i[3579][-\s]*\d{4,5}[a-z]*|intel\s*i[3579][-\s]*\d{4,5}[a-z]*)",
+        full_text,
+        re.IGNORECASE
+    )
+    if cpu_match:
+        specs.append(f"Процесор: {cpu_match.group(1).strip()}")
+
+    ram_match = re.search(r"(\b(?:4|8|12|16|24|32)\s*(?:gb|гб)\b)", full_text, re.IGNORECASE)
+    if ram_match:
+        specs.append(f"ОЗП: {ram_match.group(1).upper()}")
+
+    ssd_match = re.search(r"(\b(?:128|256|500|512|1000|1024)\s*(?:gb|гб)\b|\b1\s*(?:tb|тб)\b)", full_text, re.IGNORECASE)
+    if ssd_match:
+        specs.append(f"Накопичувач: {ssd_match.group(1).upper()}")
+
+    diag_match = re.search(r"(\b1[3456](?:\.\d)?\s*(?:дюйм|\"|″|''))", full_text, re.IGNORECASE)
+    if diag_match:
+        specs.append(f"Екран: {diag_match.group(1).strip()}")
+
+    return specs
+
+
 def analyze_with_gemini(details):
-    """Аналізує фото + текст + параметри OLX та виявляє підводні камені."""
     if not GEMINI_API_KEY:
         return {
             "clean_title": details["title"],
-            "specs": ["Не додано GEMINI_API_KEY для ШІ-аналізу"],
-            "condition": "Перегляньте опис продавця.",
-            "pitfalls": "ШІ-перевірка вимкнена."
+            "specs": extract_basic_specs_fallback(details),
+            "condition": "",
+            "pitfalls": ""
         }
 
     params_text = "\n".join(details["params_raw"]) if details["params_raw"] else "Немає"
 
     prompt = (
-        "Ти досвідчений перекуп та інженер з ремонту ноутбуків. Уважно вивчи ВСІ надані фотографії, заголовок, параметри OLX та опис продавця.\n"
+        "Ти суворий інженер з ремонту та перекупу ноутбуків. Проаналізуй фото, заголовок, параметри OLX та опис продавця.\n"
         "Поверни відповідь СТРОГО у форматі валідного JSON без markdown-обгорток:\n"
         "{\n"
-        '  "clean_title": "Точна назва моделі ноутбука (наприклад: Xiaomi RedmiBook Pro 14s)",\n'
-        '  "specs": ["пункт 1", "пункт 2", ...],\n'
-        '  "condition": "1-2 коротких речення про реальний косметичний та технічний стан",\n'
-        '  "pitfalls": "1-2 коротких речення про можливі підводні камені, розбіжності між фото й описом, вартість/складність ремонту чи ризики покупки"\n'
+        '  "clean_title": "Точна модель ноутбука",\n'
+        '  "specs": ["реальний факт 1", "реальний факт 2"],\n'
+        '  "condition": "реальний стан з фото/тексту або порожній рядок",\n'
+        '  "pitfalls": "ТІЛЬКИ реальні підозрілі знахідки або порожній рядок"\n'
         "}\n\n"
-        "Інструкції:\n"
-        "1. specs: витягни максимум реальних характеристик із фото (скріншоти Windows 'Про систему', наклейки знизу корпуса/на коробці, клавіатура), параметрів OLX та тексту. Приклади пунктів: '2021 рік', 'AMD Ryzen 5 5500U', '16 ГБ оперативної памʼяті', '512 ГБ SSD', 'Екран 14″', 'Сканер відбитка пальця', 'Акумулятор: 3–4 години'. До 6 коротких пунктів без води.\n"
-        "2. condition: чесно опиши стан (косметика, бита матриця, засвіти, сколи, відсутність зарядки чи коробки).\n"
-        "3. pitfalls: обов'язково порівняй фото з текстом! Наприклад: чи співпадає модель/процесор на коробці з тим, що в Windows; чи є сліди удару на корпусі біля розбитого екрана; чи не залочена BIOS/Windows; чи дорого коштує заміна матриці (напр. 2.5K матриця на RedmiBook Pro дорога); чи китайська розкладка клавіатури без гравіювання. Якщо все чисто — вкажи на що звернути увагу при перевірці на пошті.\n\n"
+        "СУВОРІ ПРАВИЛА:\n"
+        "1. specs: ТІЛЬКИ конкретні характеристики з фото (вікно Windows 'Про систему', наклейки, клавіатура) або тексту (рік, CPU, RAM, SSD, GPU, екран, батарея). Якщо реальних цифр немає — поверни []. Без фраз типу 'Характеристики вказані в описі'.\n"
+        "2. condition: 1-2 коротких речення ТІЛЬКИ якщо продавець вказав дефекти/стан або дефект видно на фото. Інакше \"\".\n"
+        "3. pitfalls: ТІЛЬКИ якщо реально помітив щось важливе або підозріле (розбіжність заліза на фото/коробці й у системі, бита матриця/збитий кут/петлі, китайська розкладка, пароль BIOS, відсутність SSD/зарядки, підозріло низька ціна). Якщо нічого підозрілого немає — ОБОВ'ЯЗКОВО \"\". Без банальних порад.\n\n"
         f"Заголовок: {details['title']}\n"
         f"Ціна: {details['price']}\n"
         f"Параметри OLX:\n{params_text}\n\n"
@@ -174,7 +199,6 @@ def analyze_with_gemini(details):
 
     parts = [{"text": prompt}]
 
-    # Передаємо до 5 фотографій, щоб ШІ бачив і екран, і наклейки, і коробку, і корпус
     for photo_url in details["photos"][:5]:
         try:
             img_resp = requests.get(photo_url, timeout=8)
@@ -189,10 +213,10 @@ def analyze_with_gemini(details):
         except Exception:
             pass
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.0-flash:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.2}
+        "generationConfig": {"temperature": 0.15}
     }
 
     try:
@@ -202,66 +226,77 @@ def analyze_with_gemini(details):
             raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
             raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
             parsed = json.loads(raw_text)
-            if isinstance(parsed, dict) and "specs" in parsed:
+            if isinstance(parsed, dict):
                 return parsed
         else:
-            print(f"Помилка Gemini API ({resp.status_code}): {resp.text[:200]}")
+            print(f"Помилка Gemini API ({resp.status_code}): {resp.text[:300]}")
     except Exception as e:
         print(f"Помилка розбору відповіді Gemini: {e}")
 
     return {
         "clean_title": details["title"],
-        "specs": ["Характеристики вказані в описі нижче"],
-        "condition": "Деталі стану дивіться в описі продавця.",
-        "pitfalls": "Перевірте характеристики та стан матриці на фото перед замовленням."
+        "specs": extract_basic_specs_fallback(details),
+        "condition": "",
+        "pitfalls": ""
     }
 
 
 def build_telegram_caption(item, details, ai_data):
-    model_title = html.escape(str(ai_data.get("clean_title") or details["title"]))
+    model_title = html.escape(str(ai_data.get("clean_title") or details["title"]).strip())
     price = html.escape(details["price"])
     link = html.escape(item["link"], quote=True)
 
-    specs_list = ai_data.get("specs", [])[:6]
-    specs_lines = "\n".join(f"• {html.escape(str(s))}" for s in specs_list)
+    lines = [
+        "💻ЗНАЙДЕНО НОУТБУК💻",
+        f"<b>{model_title}</b>",
+        f"💰 {price}"
+    ]
 
-    condition_text = html.escape(str(ai_data.get("condition", "Не вказано")))
-    pitfalls_text = html.escape(str(ai_data.get("pitfalls", "Уточнюйте деталі у продавця.")))
+    raw_specs = [str(s).strip() for s in ai_data.get("specs", []) if str(s).strip()]
+    bad_phrases = ("вказані в описі", "дивіться в описі", "не вказано", "немає даних")
+    clean_specs = [s for s in raw_specs if not any(bp in s.lower() for bp in bad_phrases)][:6]
+
+    if clean_specs:
+        lines.append("📋 Характеристики")
+        for s in clean_specs:
+            lines.append(f"• {html.escape(s)}")
+
+    condition_raw = str(ai_data.get("condition", "")).strip()
+    if condition_raw and not any(bp in condition_raw.lower() for bp in bad_phrases):
+        lines.append("⚠️ Стан")
+        lines.append(html.escape(condition_raw))
+
+    pitfalls_raw = str(ai_data.get("pitfalls", "")).strip()
+    banal_phrases = ("перевірте перед", "уточніть у продавця", "перевірте характеристики", "не виявлено")
+    if pitfalls_raw and not any(bp in pitfalls_raw.lower() for bp in banal_phrases):
+        lines.append("🕵️ Підводні камені")
+        lines.append(html.escape(pitfalls_raw))
 
     delivery_line = "📦 OLX Доставка доступна" if details["olx_delivery"] else "📦 OLX Доставка не вказана"
-    date_str = html.escape(details["location_date"])
+    lines.append(delivery_line)
+
+    if details["location_date"]:
+        lines.append(f"📅 Оголошення: {html.escape(details['location_date'])}")
 
     tags = details["tags"][:2] if details["tags"] else ["Xiaomi"]
     if not any("xiaomi" in t.lower() for t in tags):
         tags.insert(0, "Xiaomi")
     tags_line = " · ".join(html.escape(t) for t in tags[:2])
+    lines.append(f"🏷️ {tags_line}")
 
-    raw_seller_desc = details["description"] or "Опис відсутній."
+    lines.append(f"🔗 <a href='{link}'>Переглянути оголошення на OLX</a>")
 
-    header_block = (
-        f"💻ЗНАЙДЕНО НОУТБУК💻\n"
-        f"<b>{model_title}</b>\n"
-        f"💰 {price}\n"
-        f"📋 Характеристики\n"
-        f"{specs_lines}\n"
-        f"⚠️ Стан\n"
-        f"{condition_text}\n"
-        f"🕵️ Підводні камені\n"
-        f"{pitfalls_text}\n"
-        f"{delivery_line}\n"
-        f"📅 Оголошення: {date_str}\n"
-        f"🏷️ {tags_line}\n"
-        f"🔗 <a href='{link}'>Переглянути оголошення на OLX</a>\n"
-        f"😶‍🌫️ Переглянути опис продавця\n"
-    )
+    raw_seller_desc = details["description"].strip()
+    if raw_seller_desc:
+        lines.append("😶‍🌫️ Переглянути опис продавця")
+        header_block = "\n".join(lines) + "\n"
+        max_desc_len = max(50, 990 - len(header_block))
+        escaped_desc = html.escape(raw_seller_desc[:max_desc_len])
+        if len(raw_seller_desc) > max_desc_len:
+            escaped_desc += "..."
+        return f"{header_block}<tg-spoiler>{escaped_desc}</tg-spoiler>"
 
-    # Ліміт підпису до медіагрупи в Telegram — 1024 символи
-    max_desc_len = max(50, 990 - len(header_block))
-    escaped_desc = html.escape(raw_seller_desc[:max_desc_len])
-    if len(raw_seller_desc) > max_desc_len:
-        escaped_desc += "..."
-
-    return f"{header_block}<tg-spoiler>{escaped_desc}</tg-spoiler>"
+    return "\n".join(lines)
 
 
 def send_telegram_post(caption, photos):
@@ -334,7 +369,7 @@ def parse_olx():
         price = price_tag.get_text(strip=True) if price_tag else "Ціна не вказана"
         price_num = parse_price_value(price)
 
-        if price_num is not None and price_num > MAX_PRICE:
+        if price_num is not None and (price_num < MIN_PRICE or price_num > MAX_PRICE):
             continue
 
         loc_tag = card.find("p", {"data-testid": "location-date"})
@@ -358,13 +393,15 @@ def parse_olx():
 
 def main():
     seen_ads = load_seen_ads()
+    seen_set = set(seen_ads)
     first_run = len(seen_ads) == 0
     items, session = parse_olx()
     new_count = 0
 
     for item in reversed(items):
-        if item["link"] not in seen_ads:
-            seen_ads.add(item["link"])
+        if item["link"] not in seen_set:
+            seen_set.add(item["link"])
+            seen_ads.append(item["link"])
             new_count += 1
             if not first_run or new_count <= 3:
                 details = fetch_ad_details(
@@ -386,4 +423,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-        
+    
