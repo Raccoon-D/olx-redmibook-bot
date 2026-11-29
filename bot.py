@@ -65,13 +65,12 @@ def clean_photo_url(url):
         return None
     if url.startswith("//"):
         url = "https:" + url
-    # Замінюємо дрібні прев'ю OLX на нормальну якість
     url = re.sub(r";s=\d+x\d+", ";s=1000x700", url)
     return url
 
 
 def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc):
-    """Заходить на сторінку самого оголошення та витягує фото, повний опис, доставку та параметри."""
+    """Збирає фото, повний опис, характеристики OLX, доставку та дату зі сторінки оголошення."""
     details = {
         "title": fallback_title,
         "price": fallback_price,
@@ -79,6 +78,7 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
         "description": "",
         "photos": [],
         "olx_delivery": False,
+        "params_raw": [],
         "tags": []
     }
     try:
@@ -88,40 +88,42 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # 1. Заголовок
+        # Заголовок
         h_tag = soup.find("h4", {"data-cy": "ad_title"}) or soup.find("h1")
         if h_tag and h_tag.get_text(strip=True):
             details["title"] = h_tag.get_text(strip=True)
 
-        # 2. Повний опис
+        # Повний опис
         desc_div = soup.find("div", {"data-cy": "ad_description"})
         if desc_div:
-            # Видаляємо слово "Опис" на початку, якщо воно є
             raw_desc = desc_div.get_text("\n", strip=True)
             raw_desc = re.sub(r"^Опис\s*\n?", "", raw_desc, flags=re.IGNORECASE)
             details["description"] = raw_desc.strip()
 
-        # 3. Дата публікації
+        # Дата публікації
         posted_span = soup.find("span", {"data-cy": "ad-posted-at"})
         if posted_span:
             details["location_date"] = posted_span.get_text(strip=True)
 
-        # 4. Перевірка OLX Доставки
+        # OLX Доставка
         page_text_lower = soup.get_text(" ", strip=True).lower()
         if "olx доставка" in page_text_lower or "купити з доставкою" in page_text_lower:
             details["olx_delivery"] = True
 
-        # 5. Параметри / теги (Бренд, Стан тощо)
-        params_container = soup.find("ul")
-        if params_container:
-            for li in params_container.find_all("li"):
+        # Усі параметри зі сторінки оголошення (Діагональ, ОЗП, Стан, Марка тощо)
+        for ul in soup.find_all("ul"):
+            for li in ul.find_all("li"):
                 txt = li.get_text(" ", strip=True)
-                if ":" in txt:
-                    val = txt.split(":", 1)[1].strip()
-                    if val and len(val) < 30:
-                        details["tags"].append(val)
+                if ":" in txt and len(txt) < 80:
+                    details["params_raw"].append(txt)
+                    key, val = txt.split(":", 1)
+                    key_l = key.strip().lower()
+                    val_s = val.strip()
+                    if any(k in key_l for k in ["марка", "бренд", "стан"]):
+                        if val_s and val_s not in details["tags"]:
+                            details["tags"].append(val_s)
 
-        # 6. Фотографії з галереї
+        # Фотографії з галереї (до 10 штук)
         seen_photos = set()
         for img in soup.find_all("img"):
             src = img.get("src") or img.get("data-src") or ""
@@ -140,33 +142,40 @@ def fetch_ad_details(session, url, fallback_title, fallback_price, fallback_loc)
 
 
 def analyze_with_gemini(details):
-    """Аналізує опис та перші фото оголошення через Gemini API."""
+    """Аналізує фото + текст + параметри OLX та виявляє підводні камені."""
     if not GEMINI_API_KEY:
         return {
-            "specs": ["Не підключено GEMINI_API_KEY для ШІ-аналізу"],
-            "condition": "Перегляньте опис продавця нижче."
+            "clean_title": details["title"],
+            "specs": ["Не додано GEMINI_API_KEY для ШІ-аналізу"],
+            "condition": "Перегляньте опис продавця.",
+            "pitfalls": "ШІ-перевірка вимкнена."
         }
 
+    params_text = "\n".join(details["params_raw"]) if details["params_raw"] else "Немає"
+
     prompt = (
-        "Ти експерт з ноутбуків. Проаналізуй це оголошення про продаж ноутбука з OLX (текст та фото, якщо є).\n"
-        "Поверни відповідь СТРОГО у форматі JSON без markdown-обгорток:\n"
-        '{\n'
+        "Ти досвідчений перекуп та інженер з ремонту ноутбуків. Уважно вивчи ВСІ надані фотографії, заголовок, параметри OLX та опис продавця.\n"
+        "Поверни відповідь СТРОГО у форматі валідного JSON без markdown-обгорток:\n"
+        "{\n"
+        '  "clean_title": "Точна назва моделі ноутбука (наприклад: Xiaomi RedmiBook Pro 14s)",\n'
         '  "specs": ["пункт 1", "пункт 2", ...],\n'
-        '  "condition": "коротко про косметичний стан, дефекти чи нюанси (1-2 речення українською)"\n'
-        '}\n\n'
-        "Правила для specs (до 6 коротких пунктів українською):\n"
-        "- Витягни модель/рік (якщо видно), процесор, ОЗП, накопичувач, екран, відеокарту, автономність/особливості.\n"
-        "- Якщо на фото в налаштуваннях Windows чи на наклейках видно реальне залізо (наприклад, Ryzen або Intel, об'єм RAM/SSD) — обов'язково вкажи це.\n"
-        "- Не пиши слово 'Характеристика:', просто короткий факт, наприклад: 'Процесор: AMD Ryzen 5 5500U' або '16 ГБ оперативної памʼяті'.\n\n"
+        '  "condition": "1-2 коротких речення про реальний косметичний та технічний стан",\n'
+        '  "pitfalls": "1-2 коротких речення про можливі підводні камені, розбіжності між фото й описом, вартість/складність ремонту чи ризики покупки"\n'
+        "}\n\n"
+        "Інструкції:\n"
+        "1. specs: витягни максимум реальних характеристик із фото (скріншоти Windows 'Про систему', наклейки знизу корпуса/на коробці, клавіатура), параметрів OLX та тексту. Приклади пунктів: '2021 рік', 'AMD Ryzen 5 5500U', '16 ГБ оперативної памʼяті', '512 ГБ SSD', 'Екран 14″', 'Сканер відбитка пальця', 'Акумулятор: 3–4 години'. До 6 коротких пунктів без води.\n"
+        "2. condition: чесно опиши стан (косметика, бита матриця, засвіти, сколи, відсутність зарядки чи коробки).\n"
+        "3. pitfalls: обов'язково порівняй фото з текстом! Наприклад: чи співпадає модель/процесор на коробці з тим, що в Windows; чи є сліди удару на корпусі біля розбитого екрана; чи не залочена BIOS/Windows; чи дорого коштує заміна матриці (напр. 2.5K матриця на RedmiBook Pro дорога); чи китайська розкладка клавіатури без гравіювання. Якщо все чисто — вкажи на що звернути увагу при перевірці на пошті.\n\n"
         f"Заголовок: {details['title']}\n"
         f"Ціна: {details['price']}\n"
+        f"Параметри OLX:\n{params_text}\n\n"
         f"Опис продавця:\n{details['description'][:2500]}"
     )
 
     parts = [{"text": prompt}]
 
-    # Додаємо до 3 перших фото для візуального аналізу характеристик/дефектів екрана
-    for photo_url in details["photos"][:3]:
+    # Передаємо до 5 фотографій, щоб ШІ бачив і екран, і наклейки, і коробку, і корпус
+    for photo_url in details["photos"][:5]:
         try:
             img_resp = requests.get(photo_url, timeout=8)
             if img_resp.status_code == 200 and len(img_resp.content) < 4_000_000:
@@ -187,13 +196,13 @@ def analyze_with_gemini(details):
     }
 
     try:
-        resp = requests.post(url, json=payload, timeout=25)
+        resp = requests.post(url, json=payload, timeout=30)
         if resp.status_code == 200:
             data = resp.json()
             raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
             raw_text = re.sub(r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
             parsed = json.loads(raw_text)
-            if isinstance(parsed, dict) and "specs" in parsed and "condition" in parsed:
+            if isinstance(parsed, dict) and "specs" in parsed:
                 return parsed
         else:
             print(f"Помилка Gemini API ({resp.status_code}): {resp.text[:200]}")
@@ -201,54 +210,58 @@ def analyze_with_gemini(details):
         print(f"Помилка розбору відповіді Gemini: {e}")
 
     return {
+        "clean_title": details["title"],
         "specs": ["Характеристики вказані в описі нижче"],
-        "condition": "Деталі стану дивіться у спойлері з описом продавця."
+        "condition": "Деталі стану дивіться в описі продавця.",
+        "pitfalls": "Перевірте характеристики та стан матриці на фото перед замовленням."
     }
 
 
 def build_telegram_caption(item, details, ai_data):
-    title = html.escape(details["title"])
+    model_title = html.escape(str(ai_data.get("clean_title") or details["title"]))
     price = html.escape(details["price"])
     link = html.escape(item["link"], quote=True)
 
-    specs_lines = "\n".join(f"• {html.escape(str(s))}" for s in ai_data.get("specs", [])[:6])
-    condition_text = html.escape(str(ai_data.get("condition", "")))
+    specs_list = ai_data.get("specs", [])[:6]
+    specs_lines = "\n".join(f"• {html.escape(str(s))}" for s in specs_list)
 
-    delivery_line = "📦 OLX Доставка доступна" if details["olx_delivery"] else "📦 OLX Доставка: уточнюйте"
+    condition_text = html.escape(str(ai_data.get("condition", "Не вказано")))
+    pitfalls_text = html.escape(str(ai_data.get("pitfalls", "Уточнюйте деталі у продавця.")))
 
-    # Очищаємо дату/локацію
+    delivery_line = "📦 OLX Доставка доступна" if details["olx_delivery"] else "📦 OLX Доставка не вказана"
     date_str = html.escape(details["location_date"])
 
-    # Теги (наприклад: Xiaomi · Вживаний)
-    tags = [t for t in details["tags"] if t.lower() not in ("приватна особа", "бізнес")]
-    if not tags:
-        tags = ["Xiaomi"]
-    tags_line = " · ".join(html.escape(t) for t in tags[:3])
+    tags = details["tags"][:2] if details["tags"] else ["Xiaomi"]
+    if not any("xiaomi" in t.lower() for t in tags):
+        tags.insert(0, "Xiaomi")
+    tags_line = " · ".join(html.escape(t) for t in tags[:2])
 
-    # Опис продавця під спойлер (ліміт підпису до фото в ТГ — 1024 символи, тому обрізаємо безпечно)
     raw_seller_desc = details["description"] or "Опис відсутній."
-    base_text = (
-        f"💻<b>ЗНАЙДЕНО НОУТБУК</b>💻\n"
-        f"<b>{title}</b>\n"
-        f"💰 <b>{price}</b>\n"
-        f"📋 <b>Характеристики</b>\n"
+
+    header_block = (
+        f"💻ЗНАЙДЕНО НОУТБУК💻\n"
+        f"<b>{model_title}</b>\n"
+        f"💰 {price}\n"
+        f"📋 Характеристики\n"
         f"{specs_lines}\n"
-        f"⚠️ <b>Стан</b>\n"
+        f"⚠️ Стан\n"
         f"{condition_text}\n"
+        f"🕵️ Підводні камені\n"
+        f"{pitfalls_text}\n"
         f"{delivery_line}\n"
         f"📅 Оголошення: {date_str}\n"
         f"🏷️ {tags_line}\n"
         f"🔗 <a href='{link}'>Переглянути оголошення на OLX</a>\n"
-        f"😶‍🌫️ Переглянути опис продавця:\n"
+        f"😶‍🌫️ Переглянути опис продавця\n"
     )
 
-    # Залишаємо запас символів до 1024 для тегів <tg-spoiler></tg-spoiler>
-    max_desc_len = max(60, 990 - len(base_text))
+    # Ліміт підпису до медіагрупи в Telegram — 1024 символи
+    max_desc_len = max(50, 990 - len(header_block))
     escaped_desc = html.escape(raw_seller_desc[:max_desc_len])
     if len(raw_seller_desc) > max_desc_len:
         escaped_desc += "..."
 
-    return f"{base_text}<tg-spoiler>{escaped_desc}</tg-spoiler>"
+    return f"{header_block}<tg-spoiler>{escaped_desc}</tg-spoiler>"
 
 
 def send_telegram_post(caption, photos):
@@ -256,26 +269,24 @@ def send_telegram_post(caption, photos):
         print("Не задані BOT_TOKEN або CHAT_ID")
         return
 
-    # Якщо є фото — відправляємо групою медіа (фото зверху, текст як підпис до першого фото)
     if photos:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
         media = []
         for idx, photo_url in enumerate(photos[:10]):
-            item = {
+            entry = {
                 "type": "photo",
                 "media": photo_url
             }
             if idx == 0:
-                item["caption"] = caption
-                item["parse_mode"] = "HTML"
-            media.append(item)
+                entry["caption"] = caption
+                entry["parse_mode"] = "HTML"
+            media.append(entry)
 
-        resp = requests.post(url, json={"chat_id": CHAT_ID, "media": media}, timeout=20)
+        resp = requests.post(url, json={"chat_id": CHAT_ID, "media": media}, timeout=25)
         if resp.status_code == 200:
             return
-        print(f"Не вдалося відправити альбом ({resp.text}), пробую одне фото або текст...")
+        print(f"Помилка sendMediaGroup ({resp.text}), пробую одне фото...")
 
-        # Запасний варіант: одне фото
         url_photo = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
         resp_p = requests.post(
             url_photo,
@@ -285,7 +296,6 @@ def send_telegram_post(caption, photos):
         if resp_p.status_code == 200:
             return
 
-    # Запасний варіант без фото
     url_msg = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     resp_m = requests.post(
         url_msg,
@@ -356,7 +366,6 @@ def main():
         if item["link"] not in seen_ads:
             seen_ads.add(item["link"])
             new_count += 1
-            # При першому запуску надішлемо до 3 свіжих прикладів, щоб не перевантажувати ліміти API
             if not first_run or new_count <= 3:
                 details = fetch_ad_details(
                     session,
@@ -377,4 +386,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+        
