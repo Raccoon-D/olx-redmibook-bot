@@ -18,9 +18,7 @@ OLX_URL = (
 )
 MIN_PRICE = 0
 MAX_PRICE = 15000
-MAX_PER_RUN = 15
 DB_FILE = "seen_ads.json"
-MAX_SEEN_HISTORY = 300
 
 STOP_WORDS = [
     "чохол", "чехол", "сумка", "рюкзак", "накладка", "кейс",
@@ -41,22 +39,37 @@ HEADERS = {
 _RESOLVED_GEMINI_MODEL = None
 
 
+def normalize_ad_key(url):
+    """Повертає стабільний ключ оголошення (ID наприкінці або чистий URL без параметрів), щоб уникнути дублів."""
+    if not url:
+        return ""
+    clean_url = url.split("?")[0].split("#")[0].strip()
+    if ".html" in clean_url:
+        clean_url = clean_url.split(".html")[0] + ".html"
+    clean_url = re.sub(r"^https?://(m\.)?olx\.ua", "https://www.olx.ua", clean_url, flags=re.IGNORECASE)
+    match = re.search(r"-(ID[A-Za-z0-9]+)\.html$", clean_url)
+    if match:
+        return match.group(1)
+    return clean_url
+
+
 def load_seen_ads():
     if os.path.exists(DB_FILE):
         with open(DB_FILE, "r", encoding="utf-8") as f:
             try:
                 data = json.load(f)
                 if isinstance(data, list):
-                    return list(dict.fromkeys(data))[-MAX_SEEN_HISTORY:]
+                    normalized = [normalize_ad_key(x) for x in data if x]
+                    return list(dict.fromkeys(normalized))
             except json.JSONDecodeError:
                 return []
     return []
 
 
 def save_seen_ads(seen_list):
-    trimmed = list(dict.fromkeys(seen_list))[-MAX_SEEN_HISTORY:]
+    unique_list = list(dict.fromkeys(x for x in seen_list if x))
     with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(trimmed, f, ensure_ascii=False, indent=2)
+        json.dump(unique_list, f, ensure_ascii=False, indent=2)
 
 
 def is_trash(title):
@@ -171,7 +184,6 @@ def extract_basic_specs_fallback(details):
 
 
 def resolve_gemini_model():
-    """Находит доступную модель Gemini с поддержкой generateContent через ListModels."""
     global _RESOLVED_GEMINI_MODEL
     if _RESOLVED_GEMINI_MODEL:
         return _RESOLVED_GEMINI_MODEL
@@ -193,7 +205,6 @@ def resolve_gemini_model():
                     if "gemini" in short_name and "embedding" not in short_name:
                         supported.append(short_name)
 
-            # Предпочитаем быстрые flash-модели
             preferred = [n for n in supported if "flash" in n and "lite" not in n]
             lite = [n for n in supported if "flash-lite" in n]
             others = [n for n in supported if n not in preferred and n not in lite]
@@ -395,6 +406,7 @@ def parse_olx():
     soup = BeautifulSoup(response.text, "html.parser")
     cards = soup.find_all("div", {"data-cy": "l-card"})
     found_items = []
+    seen_in_page = set()
 
     for card in cards:
         a_tag = card.find("a", href=True)
@@ -405,6 +417,11 @@ def parse_olx():
             link = "https://www.olx.ua" + link
         if ".html" in link:
             link = link.split(".html")[0] + ".html"
+
+        ad_key = normalize_ad_key(link)
+        if not ad_key or ad_key in seen_in_page:
+            continue
+        seen_in_page.add(ad_key)
 
         title_tag = card.find("h6") or card.find("h4")
         title = title_tag.get_text(strip=True) if title_tag else "Без назви"
@@ -426,6 +443,7 @@ def parse_olx():
             continue
 
         found_items.append({
+            "key": ad_key,
             "title": title,
             "price": price,
             "location": location_date,
@@ -440,32 +458,30 @@ def main():
     seen_set = set(seen_ads)
     items, session = parse_olx()
     new_count = 0
-    sent_count = 0
 
     for item in reversed(items):
-        if item["link"] not in seen_set:
-            seen_set.add(item["link"])
-            seen_ads.append(item["link"])
+        ad_key = item["key"]
+        if ad_key and ad_key not in seen_set:
+            seen_set.add(ad_key)
+            seen_ads.append(ad_key)
             new_count += 1
-            if sent_count < MAX_PER_RUN:
-                details = fetch_ad_details(
-                    session,
-                    item["link"],
-                    item["title"],
-                    item["price"],
-                    item["location"]
-                )
-                ai_data = analyze_with_gemini(details)
-                caption = build_telegram_caption(item, details, ai_data)
-                send_telegram_post(caption, details["photos"])
-                sent_count += 1
-                time.sleep(2)
+            details = fetch_ad_details(
+                session,
+                item["link"],
+                item["title"],
+                item["price"],
+                item["location"]
+            )
+            ai_data = analyze_with_gemini(details)
+            caption = build_telegram_caption(item, details, ai_data)
+            send_telegram_post(caption, details["photos"])
+            time.sleep(2)
 
     if new_count > 0 or not os.path.exists(DB_FILE):
         save_seen_ads(seen_ads)
-    print(f"Готово. Нових оголошень: {new_count}, надіслано: {sent_count}")
+    print(f"Готово. Нових оголошень надіслано: {new_count}")
 
 
 if __name__ == "__main__":
     main()
-    
+                      
