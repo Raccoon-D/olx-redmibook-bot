@@ -18,6 +18,7 @@ OLX_URL = (
 )
 MIN_PRICE = 0
 MAX_PRICE = 15000
+MAX_PER_RUN = 15
 DB_FILE = "seen_ads.json"
 MAX_SEEN_HISTORY = 300
 
@@ -26,8 +27,8 @@ STOP_WORDS = [
     "зарядка", "зарядне", "зарядное", "блок живлення", "блок питания", "адаптер", "кабель",
     "клавіатура", "клавиатура", "тачпад", "шлейф", "петлі", "петли", "корпус", "кришка",
     "матриця", "матрица", "екран", "экран", "дисплей", "батарея", "аккумулятор", "акумулятор",
-    "кулер", "вентилятор", "материнська", "материнская", "плата", "на запчастини", "на запчасти",
-    "розбірка", "разборка", "не робочий", "нерабочий", "під ремонт", "под ремонт", "наклейка", "плівка"
+    "кулер", "вентилятор", "материнська", "материнская", "плата",
+    "розбірка", "не робочий", "нерабочий", "під ремонт", "под ремонт", "наклейка", "плівка"
 ]
 
 HEADERS = {
@@ -394,16 +395,16 @@ def parse_olx():
 def main():
     seen_ads = load_seen_ads()
     seen_set = set(seen_ads)
-    first_run = len(seen_ads) == 0
     items, session = parse_olx()
     new_count = 0
+    sent_count = 0
 
     for item in reversed(items):
         if item["link"] not in seen_set:
             seen_set.add(item["link"])
             seen_ads.append(item["link"])
             new_count += 1
-            if not first_run or new_count <= 3:
+            if sent_count < MAX_PER_RUN:
                 details = fetch_ad_details(
                     session,
                     item["link"],
@@ -414,11 +415,12 @@ def main():
                 ai_data = analyze_with_gemini(details)
                 caption = build_telegram_caption(item, details, ai_data)
                 send_telegram_post(caption, details["photos"])
+                sent_count += 1
                 time.sleep(2)
 
     if new_count > 0 or not os.path.exists(DB_FILE):
         save_seen_ads(seen_ads)
-    print(f"Готово. Нових оголошень: {new_count}")
+    print(f"Готово. Нових оголошень: {new_count}, надіслано: {sent_count}")
 
 
 if __name__ == "__main__":
