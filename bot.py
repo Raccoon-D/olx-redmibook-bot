@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import requests
 from bs4 import BeautifulSoup
@@ -8,9 +9,10 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 
 OLX_URL = (
-    "https://www.olx.ua/uk/elektronika/noutbuki-i-planchety/noutbuki/q-redmibook/"
+    "https://www.olx.ua/uk/elektronika/noutbuki-i-aksesuary/noutbuki/q-redmibook/"
     "?search%5Bfilter_float_price:to%5D=15000&search%5Border%5D=created_at:desc"
 )
+MAX_PRICE = 15000
 
 DB_FILE = "seen_ads.json"
 
@@ -25,7 +27,10 @@ STOP_WORDS = [
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Accept-Language": "uk-UA,uk;q=0.9,ru;q=0.8,en-US;q=0.7,en;q=0.6"
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.olx.ua/uk/",
+    "Connection": "keep-alive"
 }
 
 
@@ -65,10 +70,16 @@ def is_trash(title):
     return any(word in title_lower for word in STOP_WORDS)
 
 
+def parse_price_value(price_text):
+    digits = re.sub(r"[^\d]", "", price_text or "")
+    return int(digits) if digits else None
+
+
 def parse_olx():
-    response = requests.get(OLX_URL, headers=HEADERS, timeout=15)
+    session = requests.Session()
+    response = session.get(OLX_URL, headers=HEADERS, timeout=15, allow_redirects=True)
     if response.status_code != 200:
-        print(f"Ошибка OLX: статус {response.status_code}")
+        print(f"Ошибка OLX: статус {response.status_code} (URL: {response.url})")
         return []
 
     soup = BeautifulSoup(response.text, "html.parser")
@@ -90,6 +101,10 @@ def parse_olx():
 
         price_tag = card.find("p", {"data-testid": "ad-price"})
         price = price_tag.get_text(strip=True) if price_tag else "Ціна не вказана"
+        price_num = parse_price_value(price)
+
+        if price_num is not None and price_num > MAX_PRICE:
+            continue
 
         loc_tag = card.find("p", {"data-testid": "location-date"})
         location_date = loc_tag.get_text(strip=True) if loc_tag else ""
@@ -138,4 +153,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-          
+    
