@@ -1,1 +1,40 @@
 
+name: Monitor OLX RedmiBook
+
+on:
+  schedule:
+    - cron: "*/5 * * * *" # Запуск каждые 5 минут
+  workflow_dispatch: # Позволяет запустить вручную кнопкой Run workflow
+
+permissions:
+  contents: write
+
+jobs:
+  check-olx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python bot.py
+
+      - name: Commit updated seen_ads.json
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add seen_ads.json || true
+          git commit -m "Update seen_ads.json" || exit 0
+          git push
+          
