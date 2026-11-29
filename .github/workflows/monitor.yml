@@ -1,10 +1,9 @@
-
 name: Monitor OLX RedmiBook
 
 on:
   schedule:
-    - cron: "*/5 * * * *" # Запуск каждые 5 минут
-  workflow_dispatch: # Позволяет запустить вручную кнопкой Run workflow
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,6 +27,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python bot.py
 
       - name: Commit updated seen_ads.json
